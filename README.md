@@ -46,6 +46,12 @@ in alten Daten. Das reguläre Abfrageintervall beträgt 2,5 Sekunden. Bei gleich
 Origin fordert der Player nach Eingaben zusätzlich zeitnah einen Zustand an.
 Nur bereits beim Host eingegangene Daten lassen sich bei einem Abbruch wiederherstellen.
 
+Der Player meldet `supportsReplaySnapshot` und `snapshotRequestIds` beim Start.
+Diese optionalen Erweiterungen erlauben dem Host, vor einem Framewechsel für
+9.9.0 eine letzte Abfrage mit `type: 'iqbReplaySnapshotRequest'`, der
+`sessionId` und einer eindeutigen `requestId` zu senden. Erst die
+Zustandsmeldung mit entsprechender `snapshotRequestId` bestätigt die Abfrage.
+
 Die Tests laufen mit `node --test test/task-state.test.js` ohne externe DIPF-Laufzeit.
 Für einen manuellen Test eine Aufgabe mit Textfeld und Checkbox laden, beide bearbeiten,
 den nächsten Datenblock abwarten und damit eine neue Sitzung starten.

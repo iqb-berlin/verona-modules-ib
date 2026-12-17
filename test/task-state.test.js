@@ -58,6 +58,9 @@ function player() {
   return {
     commands,
     reports,
+    request: (sessionId, requestId, source = parent) => events.message({
+      source, data: { type: 'iqbReplaySnapshotRequest', sessionId, requestId }
+    }),
     poll: () => polls.forEach(cb => cb()),
     start: async (dataParts, unit = definition) => {
       events.message({
@@ -86,6 +89,21 @@ test('round trip keeps IQB variables and preloads component state before startin
   assert.deepEqual(app.commands.at(-2).state, state);
   report();
   assert.equal(app.reports.length, 1, 'stale frame response ignored');
+});
+
+test('a late poll cannot acknowledge a final save from a different frame or session', async () => {
+  const app = player();
+  const report = await app.start({});
+  app.poll();
+  app.request('foreign', 'old');
+  app.request('session', 'other', {});
+  app.request('session', 'final');
+  assert.equal(app.commands.filter(c => c.eventType === 'getTasksState').length, 2);
+  report();
+  assert.equal(app.reports[0].snapshotRequestId, undefined);
+  report();
+  assert.equal(app.reports[1].snapshotRequestId, 'final');
+  assert.ok(app.reports[1].unitState.dataParts.ibTaskState);
 });
 
 test('accepts a single matching integer, including zero, with the original ID encoding', async () => {
