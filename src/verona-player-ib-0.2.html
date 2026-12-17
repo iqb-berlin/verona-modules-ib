@@ -57,13 +57,14 @@
 <body>
 
 
+  <p id="restore-error" role="alert" hidden>Der gespeicherte Aufgabenzustand kann nicht geladen werden.</p>
   <iframe id='ib-runtime-host' style='margin: 0; padding: 0; border: 1px solid indianred; position: fixed; height: calc(100vh - 2px); width: calc(100vw - 2px); background: white'></iframe>
 
   <script>
     /* eslint-disable new-parens, class-methods-use-this, max-classes-per-file, no-use-before-define, no-console */
     const unitStateDataType = 'iqb-standard@1.4';
 
-    const taskPlayerElem = document.getElementById('ib-runtime-host');
+    let taskPlayerElem = document.getElementById('ib-runtime-host');
 
     const playerMetaData = JSON.parse(document.querySelector('script[type="application/ld+json"]').innerText);
 
@@ -82,19 +83,36 @@
     let sessionId = '';
 
     const TaskPlayer = new class {
+      // Pair the runtime's ordered replies with the request that triggered each one.
+      // An earlier periodic poll must never acknowledge a host's final save.
+      requests = [];
+
+      requestState = requestId => {
+        if (!Unit.running) return;
+        this.requests.push(requestId);
+        this.send({ eventType: 'getTasksState' });
+      };
+
       receive = (type, message) => {
         switch (type) {
-          case 'getTasksStateReturn':
+          case 'getTasksStateReturn': {
+            const snapshotRequestId = this.requests.shift();
+            const saveState = Unit.supportsRestore && TaskState.matches(message.state, Unit.definition);
             return Message.send.vopStateChangedNotification({
+              snapshotRequestId: saveState ? snapshotRequestId : undefined,
               unitState: {
                 dataParts: {
-                  variables: JSON.stringify(IQBStandard.fromIBVariablesMap(message.state.variables))
+                  variables: JSON.stringify(IQBStandard.fromIBVariablesMap(message.state.variables)),
+                  ...(saveState ? {
+                    ibTaskState: JSON.stringify({ definition: Unit.definition, state: message.state })
+                  } : {})
                 },
                 presentationProgress: 'some', // TODO
                 responseProgress: 'some', // TODO
                 unitStateDataType
               }
             });
+          }
           case 'getScoringResultReturn': {
             return Message.send.vopStateChangedNotification({
               unitState: {
@@ -129,7 +147,7 @@
       fromIBVariablesMap = variablesMap => Object.entries(variablesMap)
         .flatMap(([hostItem, variablesList]) => Object.values(variablesList)
           .map(variable => ({
-            id: this.#cleanVarId(variable.name),
+            id: this.cleanVarId(variable.name),
             status: 'VALUE_CHANGED',
             value: this.#cleanValue(variable.value),
             subForm: hostItem
@@ -137,12 +155,12 @@
 
       fromIBScoringResult = scoringResult => Object.entries(scoringResult)
         .map(([id, value]) => ({
-          id: this.#cleanVarId(id),
+          id: this.cleanVarId(id),
           status: 'VALUE_CHANGED',
           value: this.#cleanValue(value)
         }));
 
-      #cleanVarId = variableName => variableName
+      cleanVarId = variableName => variableName
         .replaceAll(/[^0-9a-zA-Z_]/g, c => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
 
       #cleanValue = value => {
@@ -161,13 +179,65 @@
       };
     };
 
+    const TaskState = new class {
+      path = ({ scope, item, task }) => `/test=${scope}/item=${item}/task=${task}`;
+
+      matches = (state, definition) => {
+        const isMap = value => value && typeof value === 'object' && !Array.isArray(value);
+        if (!['componentsState', 'variables', 'statemachines', 'incidents', 'presenterState',
+          'taskNavigatorState', 'taskResults', 'calculators'].every(key => isMap(state?.[key]))) return false;
+        const path = this.path(definition);
+        const current = state.taskNavigatorState[definition.scope];
+        if (current?.itemName !== definition.item || current.taskName !== definition.task) return false;
+        if (!isMap(state.presenterState[path])) return false;
+        if (!Object.keys(state.componentsState).every(key => key.startsWith(`${path}/`))) return false;
+        return Object.keys(state.variables).every(key => key === path);
+      };
+
+      #parse = raw => {
+        if (typeof raw !== 'string') return null;
+        try {
+          return JSON.parse(raw, (key, value) => (
+            ['__proto__', 'constructor', 'prototype'].includes(key) ? undefined : value
+          ));
+        } catch {
+          return null;
+        }
+      };
+
+      // Older records contain only IQB variables. A score or an unbound control cannot be reconstructed.
+      restoreVariables = (raw, definition, config) => {
+        const responses = this.#parse(raw);
+        if (!Array.isArray(responses)) return;
+        const path = this.path(definition);
+        (config.variables || []).forEach(variable => {
+          if (variable.type !== 'integer') return;
+          const id = IQBStandard.cleanVarId(variable.name);
+          const matches = responses.filter(r => r?.id === id && (r.subForm ?? r.subform) === path);
+          if (matches.length !== 1 || matches[0].status !== 'VALUE_CHANGED') return;
+          const { value } = matches[0];
+          if (Number.isSafeInteger(value)) Object.assign(variable, { value });
+        });
+      };
+
+      read = (raw, definition) => {
+        const snapshot = this.#parse(raw);
+        if (!snapshot?.definition) return null;
+        if (!Object.keys(definition).every(key => definition[key] === snapshot.definition[key])) return null;
+        return this.matches(snapshot.state, definition) ? snapshot.state : null;
+      };
+    };
+
     const Message = new class {
       send = new class {
-        vopStateChangedNotification = ({ unitState, playerState, log }) => {
+        vopStateChangedNotification = ({
+          unitState, playerState, log, snapshotRequestId
+        }) => {
           this.#send({
             type: 'vopStateChangedNotification',
             sessionId,
-            timeStamp: Date.now(),
+            timeStamp: new Date().toISOString(),
+            ...(snapshotRequestId ? { snapshotRequestId } : {}),
             unitState,
             playerState,
             log
@@ -177,6 +247,8 @@
         vopReadyNotification = () => {
           this.#send({
             type: 'vopReadyNotification',
+            supportsReplaySnapshot: true,
+            snapshotRequestIds: true,
             metadata: playerMetaData
           });
         };
@@ -236,10 +308,18 @@
         folder: undefined
       };
 
-      start = async data => {
+      running = false;
+
+      get supportsRestore() {
+        return this.definition.runtimeVersion === '9.9.0';
+      }
+
+      start = data => {
         if (!data.sessionId) {
           throw new VspRuntimeError('session-id-missing', 'Session-Id is missing.');
         }
+        this.running = false;
+        TaskPlayer.requests = [];
         sessionId = data.sessionId;
         if (!data.unitDefinition) {
           throw new VspRuntimeError('unit-definition-missing', 'Unit-Definition is missing.');
@@ -249,17 +329,20 @@
         const ib2veronaFile = JSON.parse(data.unitDefinition);
         // TODO catch error
         this.#setUnit(ib2veronaFile);
-        await this.#loadTaskPlayer();
+        document.getElementById('restore-error').hidden = true;
+        // A separate window per start prevents late messages from the old task reaching the new session.
+        const frame = taskPlayerElem.cloneNode(false);
+        frame.hidden = false;
+        const { package: packageName, runtimeVersion } = this.definition;
+        frame.src = `${playerConfig.directDownloadUrl}/${packageName}/runtimes/ib-runtime.${runtimeVersion}.html`;
+        frame.addEventListener('load', () => {
+          if (frame === taskPlayerElem) this.#startTaskPlayer(frame, data.unitState?.dataParts || {});
+        }, { once: true });
+        taskPlayerElem.replaceWith(frame);
+        taskPlayerElem = frame;
       };
 
-      #loadTaskPlayer = async () => {
-        // -- load runtime version
-        taskPlayerElem.addEventListener('load', this.#startTaskPlayer);
-        taskPlayerElem.addEventListener('error', () => { throw new Error('could not load'); });
-        taskPlayerElem.src = `${playerConfig.directDownloadUrl}/${this.definition.package}/runtimes/ib-runtime.${this.definition.runtimeVersion}.html`;
-      };
-
-      #startTaskPlayer = async () => {
+      #startTaskPlayer = async (frame, parts) => {
         // -- login
         TaskPlayer.send({ eventType: 'setUserId', id: `verona:${sessionId}` });
 
@@ -274,7 +357,21 @@
         }
 
         const itemConfig = await configFileCallResponse.json();
-        // TODO catch error
+        if (frame !== taskPlayerElem) return;
+
+        let saved;
+        if (parts.ibTaskState !== undefined) {
+          if (this.supportsRestore) saved = TaskState.read(parts.ibTaskState, this.definition);
+          if (!saved) {
+            // Starting with defaults would allow the next periodic report to overwrite the saved state.
+            taskPlayerElem.hidden = true;
+            document.getElementById('restore-error').hidden = false;
+            Message.send.vopRuntimeErrorNotification('invalid-task-state', 'Cannot restore this task state.');
+            return;
+          }
+        } else if (this.supportsRestore && parts.variables !== undefined) {
+          TaskState.restoreVariables(parts.variables, this.definition, itemConfig);
+        }
 
         // -- set taskSequencer
         TaskPlayer.send({
@@ -293,12 +390,28 @@
           libraryPathsMap: { MathJax: mathJaxCdnUrl === undefined ? 'math-jax unknown' : mathJaxCdnUrl }
         });
 
+        if (saved) TaskPlayer.send({ eventType: 'preloadTasksState', state: saved });
         TaskPlayer.send({
           eventType: 'startTask',
           item: this.definition.item,
           task: this.definition.task,
           scope: this.definition.scope
         });
+        this.running = true;
+
+        // Same-origin input can be captured before the next periodic poll.
+        if (this.supportsRestore && frame.contentDocument) {
+          let timer;
+          const requestState = () => {
+            clearTimeout(timer);
+            timer = setTimeout(() => {
+              if (frame === taskPlayerElem) TaskPlayer.requestState();
+            }, 60);
+          };
+          ['input', 'change', 'click'].forEach(type => {
+            frame.contentDocument.addEventListener(type, requestState, true);
+          });
+        }
       };
 
       #setUnit = unitDef => {
@@ -326,12 +439,18 @@
     }
 
     window.addEventListener('message', event => {
-      if (typeof event.data === 'object'
-        && typeof event.data.type !== 'undefined'
+      if (event.source === window.parent && event.data?.type === 'iqbReplaySnapshotRequest') {
+        if (sessionId && event.data.sessionId === sessionId && Unit.supportsRestore) {
+          const { requestId } = event.data;
+          TaskPlayer.requestState(typeof requestId === 'string' ? requestId : undefined);
+        }
+        return;
+      }
+      if (event.source === window.parent && typeof event.data?.type === 'string'
         && event.data.type.startsWith('vop')
       ) {
         Message.receive(event.data.type, event.data);
-      } else if (typeof event.data === 'string'
+      } else if (Unit.running && event.source === taskPlayerElem.contentWindow && typeof event.data === 'string'
         && event.data.includes('"eventType":')
       ) {
         const data = JSON.parse(event.data);
@@ -356,12 +475,9 @@
     document.addEventListener('vopNavigationDeniedNotification', () => { /* TODO */ });
     document.addEventListener('vopPlayerConfigChangedNotification', () => { /* TODO */ });
 
+    setInterval(() => TaskPlayer.requestState(), 2500);
     setInterval(() => {
-      TaskPlayer.send({
-        eventType: 'getTasksState'
-      });
-    }, 2500);
-    setInterval(() => {
+      if (!Unit.running) return;
       TaskPlayer.send({
         eventType: 'getScoringResult'
       });

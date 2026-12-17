@@ -24,6 +24,38 @@ Für jedes Booklet mit IB-Inhalten wird ein solches Paket benötigt.
 5. edit xmls as desired
 6. upload everything to testcenter
 
+## Gespeicherte Eingaben wiederherstellen
+
+Für die DIPF-Laufzeit 9.9.0 kann der Host die gesammelten `unitState.dataParts` beim
+nächsten `vopStartCommand` mit derselben Unit-Definition zurückgeben. Die vorhandenen
+Blöcke `variables` und `scores` behalten ihr Format. Der zusätzliche Block `ibTaskState`
+enthält den JSON-serialisierten Laufzeitzustand mit der zugehörigen Definition. Bei
+der Auswertung ist er als interner Zustand zu behandeln. Er enthält auch Freitext,
+Interaktionsdaten und Darstellungszustände. Beim Speichern gelten die gleichen
+Zugriffsbeschränkungen und Löschfristen wie für die Antworten.
+
+Der Player prüft Paket, Ordner, Laufzeitversion, Scope, Item und Task und übergibt den
+Zustand zwischen `addItem` und `startTask` an die Laufzeit. Ein unpassender oder
+unvollständiger Zustandsblock stoppt den Start mit `invalid-task-state`. Dadurch meldet
+der Player keine Startwerte über einen abgelehnten Zustand. Geänderte Aufgabeninhalte
+sollten eine eigene Paketkennung erhalten.
+
+Bei älteren Daten ohne `ibTaskState` können nur eindeutig zugeordnete Ganzzahlen
+aus `variables` wiederhergestellt werden. Eingaben ohne gespeicherte Variable fehlen
+in alten Daten. Das reguläre Abfrageintervall beträgt 2,5 Sekunden. Bei gleicher
+Origin fordert der Player nach Eingaben zusätzlich zeitnah einen Zustand an.
+Nur bereits beim Host eingegangene Daten lassen sich bei einem Abbruch wiederherstellen.
+
+Der Player meldet `supportsReplaySnapshot` und `snapshotRequestIds` beim Start.
+Diese optionalen Erweiterungen erlauben dem Host, vor einem Framewechsel für
+9.9.0 eine letzte Abfrage mit `type: 'iqbReplaySnapshotRequest'`, der
+`sessionId` und einer eindeutigen `requestId` zu senden. Erst die
+Zustandsmeldung mit entsprechender `snapshotRequestId` bestätigt die Abfrage.
+
+Die Tests laufen mit `node --test test/task-state.test.js` ohne externe DIPF-Laufzeit.
+Für einen manuellen Test eine Aufgabe mit Textfeld und Checkbox laden, beide bearbeiten,
+den nächsten Datenblock abwarten und damit eine neue Sitzung starten.
+
 ## Features
 
 | Feature                                    | IB    | V/ITC  | Status                                                                  |
@@ -38,7 +70,7 @@ Für jedes Booklet mit IB-Inhalten wird ein solches Paket benötigt.
 | VariablenState NOT_REACHED / DISPLAYED     | Nein? | Ja     | Prüfen (ebenso)                                                         
 | Eingaben wegspeichern                      | Ja    | Ja     | Done                                                                    |
 | Logs wegspeichern                          | Ja    | Ja     | TODO                                                                    |
-| Eingaben/Aufgabenzustand wiederherstellen  | Ja?   | Ja     | TODO (warscheinl. möglich über Replay?)                                 |
+| Eingaben/Aufgabenzustand wiederherstellen  | Ja    | Ja     | Laufzeit 9.9.0, siehe oben                                              |
 | Replay                                     | Ja    | Nein   |                                                                         |
 | Fokus tracken                              | Nein  | Ja     | Wahrscheinlich unmöglich ohne Anpassung der IB-Runtime                  |
 | Print-Modus                                | Nein  | Ja     | (wird auf DIPF seite eventuell entwickelt)                              |
